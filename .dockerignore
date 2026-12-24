@@ -1,0 +1,33 @@
+# Version control & local secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Python environments & build/cache artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Tests, docs, and local IDE/agent directories
+tests/
+.github/
+.vscode/
+.idea/
+.cursor/
+.claude/
+.gemini/
+README.md
+LICENSE
+docker-compose.yml
+.DS_Store
+Thumbs.db
