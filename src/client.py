@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-DEFAULT_BASE_URL = "https://api.frankfurter.app"
+DEFAULT_BASE_URL = "https://api.frankfurter.dev/v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -25,7 +25,8 @@ def _normalize_currency(code: str) -> str:
     cleaned = code.strip().upper()
     if len(cleaned) != 3 or not cleaned.isalpha():
         raise FXClientError(
-            f"Invalid currency code '{code}'. Expected a 3-letter ISO 4217 code (e.g., 'USD', 'EUR')."
+            f"Invalid currency code '{code}'. "
+            "Expected a 3-letter ISO 4217 code (e.g., 'USD', 'EUR')."
         )
     return cleaned
 
@@ -48,7 +49,9 @@ def _validate_iso_date(date_str: str) -> str:
     """Validate that date_str is a real calendar date in YYYY-MM-DD format."""
     cleaned = date_str.strip()
     if not _ISO_DATE_RE.match(cleaned):
-        raise FXClientError(f"Invalid date '{date_str}'. Expected YYYY-MM-DD format (e.g., '2024-01-15').")
+        raise FXClientError(
+            f"Invalid date '{date_str}'. Expected YYYY-MM-DD format (e.g., '2024-01-15')."
+        )
     try:
         dt.date.fromisoformat(cleaned)
     except ValueError as exc:
@@ -81,8 +84,9 @@ class FrankfurterClient:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or (not self._external_client and self._client.is_closed):
             self._client = httpx.AsyncClient(
-                base_url=self.base_url,
+                base_url=f"{self.base_url}/",
                 timeout=httpx.Timeout(self.timeout),
+                follow_redirects=True,
                 headers={"Accept": "application/json"},
             )
         return self._client
@@ -95,8 +99,9 @@ class FrankfurterClient:
     async def _request(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute a GET request against Frankfurter and translate errors into FXClientError."""
         client = self._get_client()
+        relative_path = path.lstrip("/")
         try:
-            response = await client.get(path, params=params)
+            response = await client.get(relative_path, params=params)
             response.raise_for_status()
         except httpx.TimeoutException as exc:
             raise FXClientError(
@@ -135,21 +140,21 @@ class FrankfurterClient:
         symbol_list = _normalize_symbols(symbols)
 
         if symbol_list == [base_code]:
-            data = await self._request("/latest", params={"from": base_code})
+            data = await self._request("latest", params={"base": base_code})
             return {
                 "base": base_code,
                 "date": data.get("date"),
                 "rates": {base_code: 1.0},
             }
 
-        params: dict[str, Any] = {"from": base_code}
+        params: dict[str, Any] = {"base": base_code}
         include_base_rate = False
         if symbol_list is not None:
             filtered = [code for code in symbol_list if code != base_code]
             include_base_rate = len(filtered) != len(symbol_list)
-            params["to"] = ",".join(filtered)
+            params["symbols"] = ",".join(filtered)
 
-        data = await self._request("/latest", params=params)
+        data = await self._request("latest", params=params)
         rates = dict(data.get("rates", {}))
         if include_base_rate:
             rates[base_code] = 1.0
@@ -167,7 +172,7 @@ class FrankfurterClient:
         to_currency: str,
     ) -> dict[str, Any]:
         """Convert a positive monetary amount from one currency to another."""
-        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        if isinstance(amount, bool) or not isinstance(amount, int | float):
             raise FXClientError("Amount must be a numeric value greater than 0.")
         if not math.isfinite(amount) or amount <= 0:
             raise FXClientError("Amount must be a finite number greater than 0.")
@@ -186,20 +191,23 @@ class FrankfurterClient:
             }
 
         data = await self._request(
-            "/latest",
-            params={"amount": amount, "from": source, "to": target},
+            "latest",
+            params={"base": source, "symbols": target},
         )
         rates = data.get("rates", {})
         if target not in rates:
-            raise FXClientError(f"Conversion rate for '{target}' was not returned by the upstream API.")
+            raise FXClientError(
+                f"Conversion rate for '{target}' was not returned by the upstream API."
+            )
 
-        converted = float(rates[target])
+        rate = float(rates[target])
+        converted = round(float(amount) * rate, 6)
         return {
             "amount": float(amount),
             "from_currency": source,
             "to_currency": target,
             "converted_amount": converted,
-            "rate": converted / float(amount),
+            "rate": rate,
             "date": data.get("date"),
         }
 
@@ -224,13 +232,14 @@ class FrankfurterClient:
             }
 
         data = await self._request(
-            f"/{clean_date}",
-            params={"from": base_code, "to": target_code},
+            clean_date,
+            params={"base": base_code, "symbols": target_code},
         )
         rates = data.get("rates", {})
         if target_code not in rates:
             raise FXClientError(
-                f"Historical rate for '{target_code}' on '{clean_date}' was not returned by the upstream API."
+                f"Historical rate for '{target_code}' on '{clean_date}' "
+                "was not returned by the upstream API."
             )
 
         return {

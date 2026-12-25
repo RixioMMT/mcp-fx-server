@@ -20,6 +20,7 @@ RUN pip install --no-cache-dir . \
 
 USER appuser
 
+# Exposes Streamable HTTP MCP endpoint at /mcp and liveness probe at /health
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

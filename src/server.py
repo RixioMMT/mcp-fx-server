@@ -1,4 +1,4 @@
-"""FastMCP server exposing ECB FX tools over SSE with Bearer token authentication."""
+"""FastMCP server exposing ECB FX tools over Streamable HTTP with Bearer token auth."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from src.client import FXClientError, FrankfurterClient
+from src.client import FrankfurterClient, FXClientError
 
 load_dotenv()
 
@@ -24,7 +24,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mcp_fx_server")
 
-mcp = FastMCP("mcp-fx-server")
+mcp = FastMCP(
+    "mcp-fx-server",
+    streamable_http_path="/mcp",
+)
 
 
 @mcp.tool()
@@ -92,8 +95,10 @@ async def get_historical_rate(
 class BearerAuthMiddleware:
     """Pure ASGI middleware enforcing Bearer token auth via constant-time comparison.
 
-    Implemented directly against the ASGI interface (instead of Starlette's
-    BaseHTTPMiddleware) so Server-Sent Events (SSE) streams are never buffered.
+    Protects the Streamable HTTP endpoint (/mcp) and all other non-public routes
+    while keeping GET /health unauthenticated. Implemented directly against the
+    ASGI interface (instead of Starlette's BaseHTTPMiddleware) so streaming
+    responses are never buffered and lifespan events pass through untouched.
     """
 
     def __init__(
@@ -164,8 +169,8 @@ async def health_check(_request: Request) -> JSONResponse:
 
 
 def create_app(api_key: str | None = None) -> ASGIApp:
-    """Build the Starlette SSE ASGI application wrapped with BearerAuthMiddleware."""
-    starlette_app = mcp.sse_app()
+    """Build the Starlette Streamable HTTP ASGI app wrapped with BearerAuthMiddleware."""
+    starlette_app = mcp.streamable_http_app()
     starlette_app.add_route("/health", health_check, methods=["GET"])
     return BearerAuthMiddleware(starlette_app, api_key=api_key)
 
@@ -180,10 +185,11 @@ def main() -> None:
 
     if not os.getenv("MCP_API_KEY", "").strip():
         logger.warning(
-            "MCP_API_KEY is empty or unset. Authenticated endpoints will return HTTP 500 until configured."
+            "MCP_API_KEY is empty or unset. "
+            "Authenticated endpoints will return HTTP 500 until configured."
         )
 
-    logger.info("Starting mcp-fx-server on http://%s:%d/sse", host, port)
+    logger.info("Starting mcp-fx-server (Streamable HTTP) on http://%s:%d/mcp", host, port)
     uvicorn.run(app, host=host, port=port, log_level=os.getenv("LOG_LEVEL", "info").lower())
 
 
