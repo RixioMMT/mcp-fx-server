@@ -218,13 +218,33 @@ mcp-fx-server/
 
 ## Cloud Deployment Notes
 
-When deploying `mcp-fx-server` beyond localhost (e.g., Google Cloud Run, AWS ECS/Fargate, Azure Container Apps, Fly.io, or Kubernetes):
+`mcp-fx-server` is cloud-agnostic out of the box—the container reads `PORT`, `MCP_API_KEY`, `MCP_ALLOWED_HOSTS`, and `MCP_STATELESS_HTTP` from environment variables, so it deploys cleanly with **zero code changes** to Render, Google Cloud Run, Railway, Fly.io, AWS App Runner / ECS Fargate, Azure Container Apps, or Kubernetes.
 
-1. **Terminate TLS at the Edge:** Always place the container behind HTTPS (managed load balancer, Cloud Run ingress, Caddy, or Nginx) so `Authorization: Bearer` tokens are never transmitted in plaintext.
-2. **Use a Secret Manager:** Inject `MCP_API_KEY` from GCP Secret Manager, AWS Secrets Manager, or Kubernetes Secrets rather than a `.env` file, and rotate keys periodically.
-3. **DNS Rebinding / Host Allowlist:** By default, `FastMCP` restricts `Host` headers to localhost (`127.0.0.1` / `localhost`) for DNS rebinding protection. When serving on a public domain behind a reverse proxy, configure `TransportSecuritySettings(allowed_hosts=["your-domain.example.com"])` on `FastMCP`.
-4. **Horizontal Scaling (`stateless_http=True`):** The default stateful Streamable HTTP session manager keeps session state in memory on a single container instance. If scaling across multiple replicas behind a non-sticky load balancer, initialize `FastMCP(..., stateless_http=True)` so every HTTP request is self-contained.
-5. **Rate Limiting & Observability:** Add edge rate limiting at your gateway/WAF and wire `GET /health` to your platform's liveness/readiness probe.
+### Environment Variables for Cloud Hosting
+
+| Variable | Recommended Cloud Value | Purpose |
+| :--- | :--- | :--- |
+| `MCP_API_KEY` | Strong random secret (via secret manager) | Required Bearer token for `/mcp`. |
+| `MCP_ALLOWED_HOSTS` | `<your-service-hostname>` (comma-separated) | Adds your public cloud hostname(s) to FastMCP's DNS rebinding `Host` allowlist (prevents `421 Misdirected Request` behind cloud proxies while keeping DNS rebinding protection active). |
+| `MCP_STATELESS_HTTP` | `true` | Runs Streamable HTTP in stateless mode so scale-to-zero spin-downs, restarts, and multi-replica load balancers never fail on stale in-memory sessions. |
+| `PORT` | Injected automatically by host (default `8000`) | Listening port (used by both Uvicorn and the Docker `HEALTHCHECK`). |
+
+### Example: Deploying to Render (Free Tier)
+
+1. Create a new **Web Service** in Render connected to this repository with **Runtime: Docker**.
+2. Set **Health Check Path** to `/health`.
+3. Add environment variables in the Render dashboard:
+   - `MCP_API_KEY` = `<strong-random-secret>`
+   - `MCP_ALLOWED_HOSTS` = `<your-service>.onrender.com`
+   - `MCP_STATELESS_HTTP` = `true`
+4. Verify with MCP Inspector (**Streamable HTTP** → `https://<your-service>.onrender.com/mcp`, header `Authorization: Bearer <your-render-key>`). *(Note: Render Free instances spin down after ~15 minutes of inactivity, so the first cold request may take 30–50 seconds.)*
+
+### Production Hardening Checklist
+
+1. **Terminate TLS at the Edge:** Always serve behind HTTPS (automatic on Render, Cloud Run, Fly.io, Railway, and App Runner; configure via ALB/Ingress on ECS/Kubernetes) so `Authorization: Bearer` tokens are never sent in plaintext.
+2. **Use a Secret Manager:** Store `MCP_API_KEY` in your cloud provider's secret store and rotate it periodically.
+3. **Keep Explicit `MCP_ALLOWED_HOSTS`:** Prefer explicit hostnames (e.g., `mcp.example.com`) rather than `*` so DNS rebinding protection stays active.
+4. **Rate Limiting & Observability:** Add edge rate limiting at your gateway/WAF and point your platform's liveness/readiness probe to `GET /health`.
 
 ---
 

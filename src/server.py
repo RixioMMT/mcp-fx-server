@@ -10,6 +10,7 @@ from typing import Any
 import uvicorn
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -24,13 +25,93 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mcp_fx_server")
 
-mcp = FastMCP(
-    "mcp-fx-server",
-    streamable_http_path="/mcp",
-)
+_DEFAULT_ALLOWED_HOSTS = [
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "localhost",
+    "localhost:*",
+    "[::1]",
+    "[::1]:*",
+]
+_DEFAULT_ALLOWED_ORIGINS = [
+    "http://127.0.0.1",
+    "http://127.0.0.1:*",
+    "http://localhost",
+    "http://localhost:*",
+    "http://[::1]",
+    "http://[::1]:*",
+]
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
-@mcp.tool()
+def parse_bool_env(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable safely."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in _TRUTHY_VALUES
+
+
+def _clean_host_entry(raw_entry: str) -> str:
+    """Normalize a host entry by stripping optional URL scheme, path, and whitespace."""
+    cleaned = raw_entry.strip()
+    if "://" in cleaned:
+        cleaned = cleaned.split("://", 1)[1]
+    cleaned = cleaned.split("/", 1)[0].strip()
+    return cleaned
+
+
+def build_transport_security(
+    allowed_hosts_raw: str | None = None,
+) -> TransportSecuritySettings:
+    """Build FastMCP DNS rebinding protection settings from MCP_ALLOWED_HOSTS.
+
+    Always preserves localhost defaults and adds any comma-separated cloud or
+    reverse-proxy hostnames configured in MCP_ALLOWED_HOSTS. Setting
+    MCP_ALLOWED_HOSTS="*" explicitly disables Host/Origin DNS rebinding checks
+    (BearerAuthMiddleware still enforces authentication).
+    """
+    raw = os.getenv("MCP_ALLOWED_HOSTS", "") if allowed_hosts_raw is None else allowed_hosts_raw
+    entries = [_clean_host_entry(item) for item in raw.split(",") if _clean_host_entry(item)]
+
+    if "*" in entries:
+        logger.warning(
+            "MCP_ALLOWED_HOSTS includes '*'; disabling DNS rebinding Host/Origin checks. "
+            "Prefer explicit hostnames in production."
+        )
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+    allowed_hosts = list(_DEFAULT_ALLOWED_HOSTS)
+    allowed_origins = list(_DEFAULT_ALLOWED_ORIGINS)
+
+    for entry in entries:
+        if entry not in allowed_hosts:
+            allowed_hosts.append(entry)
+
+        # Bare hostnames (without explicit port) also allow wildcard ports so
+        # requests work whether proxies omit or include :443 / internal ports.
+        has_port = entry.endswith(":*") or (
+            ":" in entry and not (entry.startswith("[") and entry.endswith("]"))
+        )
+        if not has_port:
+            wildcard_entry = f"{entry}:*"
+            if wildcard_entry not in allowed_hosts:
+                allowed_hosts.append(wildcard_entry)
+            for origin in (f"https://{entry}", f"https://{wildcard_entry}"):
+                if origin not in allowed_origins:
+                    allowed_origins.append(origin)
+        else:
+            origin = f"https://{entry}"
+            if origin not in allowed_origins:
+                allowed_origins.append(origin)
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
 async def get_latest_rates(base: str = "USD", symbols: str | None = None) -> dict[str, Any]:
     """Get the latest European Central Bank foreign exchange rates.
 
@@ -45,7 +126,6 @@ async def get_latest_rates(base: str = "USD", symbols: str | None = None) -> dic
             raise ValueError(str(exc)) from exc
 
 
-@mcp.tool()
 async def convert_currency(
     amount: float,
     from_currency: str,
@@ -72,7 +152,6 @@ async def convert_currency(
             raise ValueError(str(exc)) from exc
 
 
-@mcp.tool()
 async def get_historical_rate(
     date: str,
     base: str = "USD",
@@ -90,6 +169,33 @@ async def get_historical_rate(
             return await client.get_historical_rate(date=date, base=base, target=target)
         except FXClientError as exc:
             raise ValueError(str(exc)) from exc
+
+
+def create_mcp_server(
+    *,
+    stateless_http: bool | None = None,
+    allowed_hosts: str | None = None,
+) -> FastMCP:
+    """Create a configured FastMCP instance with FX tools registered."""
+    resolved_stateless = (
+        parse_bool_env("MCP_STATELESS_HTTP", default=False)
+        if stateless_http is None
+        else stateless_http
+    )
+    transport_security = build_transport_security(allowed_hosts_raw=allowed_hosts)
+    server = FastMCP(
+        "mcp-fx-server",
+        streamable_http_path="/mcp",
+        stateless_http=resolved_stateless,
+        transport_security=transport_security,
+    )
+    server.tool()(get_latest_rates)
+    server.tool()(convert_currency)
+    server.tool()(get_historical_rate)
+    return server
+
+
+mcp = create_mcp_server()
 
 
 class BearerAuthMiddleware:
@@ -168,9 +274,19 @@ async def health_check(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
-def create_app(api_key: str | None = None) -> ASGIApp:
+def create_app(
+    api_key: str | None = None,
+    *,
+    stateless_http: bool | None = None,
+    allowed_hosts: str | None = None,
+) -> ASGIApp:
     """Build the Starlette Streamable HTTP ASGI app wrapped with BearerAuthMiddleware."""
-    starlette_app = mcp.streamable_http_app()
+    server = (
+        mcp
+        if stateless_http is None and allowed_hosts is None
+        else create_mcp_server(stateless_http=stateless_http, allowed_hosts=allowed_hosts)
+    )
+    starlette_app = server.streamable_http_app()
     starlette_app.add_route("/health", health_check, methods=["GET"])
     return BearerAuthMiddleware(starlette_app, api_key=api_key)
 
@@ -189,7 +305,12 @@ def main() -> None:
             "Authenticated endpoints will return HTTP 500 until configured."
         )
 
-    logger.info("Starting mcp-fx-server (Streamable HTTP) on http://%s:%d/mcp", host, port)
+    logger.info(
+        "Starting mcp-fx-server (Streamable HTTP, stateless=%s) on http://%s:%d/mcp",
+        mcp.settings.stateless_http,
+        host,
+        port,
+    )
     uvicorn.run(app, host=host, port=port, log_level=os.getenv("LOG_LEVEL", "info").lower())
 
 

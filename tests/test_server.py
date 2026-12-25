@@ -15,11 +15,14 @@ from starlette.testclient import TestClient
 from src.client import FXClientError
 from src.server import (
     BearerAuthMiddleware,
+    build_transport_security,
     convert_currency,
     create_app,
+    create_mcp_server,
     get_historical_rate,
     get_latest_rates,
     health_check,
+    parse_bool_env,
 )
 
 
@@ -199,6 +202,89 @@ def test_streamable_http_app_integration() -> None:
         )
         assert auth_resp.status_code == 200
         assert "mcp-fx-server" in auth_resp.text
+
+
+def test_build_transport_security_defaults_and_custom_hosts() -> None:
+    default_sec = build_transport_security("")
+    assert default_sec.enable_dns_rebinding_protection is True
+    assert "localhost:*" in default_sec.allowed_hosts
+    assert "127.0.0.1:*" in default_sec.allowed_hosts
+
+    cloud_sec = build_transport_security(
+        "https://mcp-fx-server.onrender.com/, api.example.com:8443"
+    )
+    assert cloud_sec.enable_dns_rebinding_protection is True
+    assert "mcp-fx-server.onrender.com" in cloud_sec.allowed_hosts
+    assert "mcp-fx-server.onrender.com:*" in cloud_sec.allowed_hosts
+    assert "https://mcp-fx-server.onrender.com" in cloud_sec.allowed_origins
+    assert "api.example.com:8443" in cloud_sec.allowed_hosts
+    assert "https://api.example.com:8443" in cloud_sec.allowed_origins
+
+    wildcard_sec = build_transport_security("*")
+    assert wildcard_sec.enable_dns_rebinding_protection is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("false", False),
+        ("0", False),
+        ("", False),
+    ],
+)
+def test_parse_bool_env(monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool) -> None:
+    monkeypatch.setenv("MCP_STATELESS_HTTP", raw)
+    assert parse_bool_env("MCP_STATELESS_HTTP", default=False) is expected
+
+
+def test_create_mcp_server_reads_stateless_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_STATELESS_HTTP", "true")
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "mcp-fx-server.onrender.com")
+    server = create_mcp_server()
+    assert server.settings.stateless_http is True
+    assert server.settings.transport_security is not None
+    assert "mcp-fx-server.onrender.com" in server.settings.transport_security.allowed_hosts
+
+
+def test_cloud_host_header_and_stateless_http_integration() -> None:
+    """Verify Host header allowlisting (421 vs 200) and stateless Streamable HTTP mode."""
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "cloud-client", "version": "1.0.0"},
+        },
+    }
+    headers = {
+        "Authorization": "Bearer cloud-secret",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    cloud_app = create_app(
+        api_key="cloud-secret",
+        stateless_http=True,
+        allowed_hosts="mcp-fx-server.onrender.com",
+    )
+
+    with TestClient(cloud_app, base_url="https://mcp-fx-server.onrender.com") as client:
+        allowed_resp = client.post("/mcp", headers=headers, json=init_payload)
+        assert allowed_resp.status_code == 200
+        assert "mcp-fx-server" in allowed_resp.text
+
+        blocked_resp = client.post(
+            "/mcp",
+            headers={**headers, "Host": "evil.example.com"},
+            json=init_payload,
+        )
+        assert blocked_resp.status_code == 421
 
 
 class _StubFXClient:
