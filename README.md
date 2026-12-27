@@ -250,7 +250,7 @@ mcp-fx-server/
 
 ## Ecosystem / Companion RAG Backend
 
-This repository is the companion MCP server to [`rag-doc-pipeline`](https://github.com/RixioMMT/rag-doc-pipeline), a Dockerized enterprise RAG document Q&A API built with FastAPI, LangChain LCEL, Gemini, and PostgreSQL (`pgvector`). Using the same Bearer-authenticated HTTP client pattern in `src/client.py`, an MCP tool (e.g., `search_ops_knowledge_base`) can wrap `rag-doc-pipeline`'s `POST /query` endpoint so AI agents can retrieve grounded runbook and compliance citations alongside live FX tools without risking ungrounded hallucinations.
+This repository is the companion MCP server to [`rag-doc-pipeline`](https://github.com/RixioMMT/rag-doc-pipeline), a Dockerized enterprise RAG document Q&A API built with FastAPI, LangChain LCEL, Gemini, and PostgreSQL (`pgvector`). Using the same async `httpx` client pattern in `src/client.py`—extended with an outbound `Authorization: Bearer` header for `RAG_API_KEY`—an MCP tool (e.g., `search_ops_knowledge_base`) can wrap `rag-doc-pipeline`'s `POST /query` endpoint so AI agents can retrieve grounded runbook and compliance citations alongside live FX tools without risking ungrounded hallucinations.
 
 ---
 
